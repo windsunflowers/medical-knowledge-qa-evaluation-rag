@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-import concurrent.futures
 import html
+import json
 import re
 import sys
-import time
+import uuid
 from pathlib import Path
 
 import streamlit as st
@@ -27,7 +27,14 @@ from rag_system.config import (
 )
 from rag_system.core.resources import configure_page, get_medical_collection, initialize_session_state, load_resources
 from rag_system.core.state import AppResources
-from rag_system.services.evaluation import generate_evaluation_dataset, process_single_evaluation
+from rag_system.ui.evaluation_panel import render_evaluation_tab
+from rag_system.services.feedback import (
+    DISLIKE_REASON_BY_LABEL,
+    DISLIKE_REASON_LABELS,
+    get_feedback_summary,
+    list_feedback,
+    save_feedback,
+)
 from rag_system.services.indexing import clear_index, load_knowledge_base, save_knowledge_base
 from rag_system.services.medical_loader import load_medical_chunks
 from rag_system.services.rag_pipeline import rag_pipeline_stream
@@ -366,7 +373,239 @@ def render_sidebar(resources: AppResources):
             if st.button("一键加载 medical.json", use_container_width=True):
                 load_medical_knowledge_base(resources)
 
+        st.markdown("---")
+        _render_feedback_sidebar_summary()
+
     return selected_rag_model, selected_gen_model, selected_judge_model
+
+
+def _render_feedback_sidebar_summary() -> None:
+    """在侧边栏底部折叠展示已收集的显式反馈汇总，便于查看归因分布。"""
+    try:
+        summary = get_feedback_summary()
+    except Exception:
+        return
+    with st.expander(f"用户反馈统计（共 {summary['total']} 条）", expanded=False):
+        c1, c2 = st.columns(2)
+        c1.metric("👍 有帮助", summary["up"])
+        c2.metric("👎 待改进", summary["down"])
+        if summary["down"] > 0:
+            st.caption("点踩归因分布：")
+            for label, count in summary["reason_counts"].items():
+                if count > 0:
+                    hint = DISLIKE_REASON_BY_LABEL[label]["pipeline_hint"]
+                    st.caption(f"- {label}：**{count}**（{hint}）")
+        if summary["total"] > 0:
+            records = list_feedback(limit=500)
+            st.download_button(
+                "导出反馈日志 (JSON)",
+                data=json.dumps(records, ensure_ascii=False, indent=2),
+                file_name="rag_user_feedback.json",
+                mime="application/json",
+                use_container_width=True,
+                key="download_feedback_logs",
+            )
+        else:
+            st.caption("暂无反馈记录；可在每条回答底部点击 👍 / 👎 提交。")
+
+
+def _extract_cited_diseases(text: str, parents: list | None) -> list[str]:
+    """提取回答中引用的疾病名，用于反馈日志留痕。"""
+    tags = _SOURCE_TAG_RE.findall(text or "")
+    seen: set[str] = set()
+    diseases: list[str] = []
+    for disease, _ in tags:
+        name = disease.strip()
+        if name and name not in seen:
+            seen.add(name)
+            diseases.append(name)
+    if diseases:
+        return diseases
+    return [name for name in (_extract_disease_name(p) for p in (parents or [])) if name]
+
+
+def _render_message_feedback(
+    message: dict,
+    msg_index: int,
+    user_query: str,
+    selected_rag_model: str,
+) -> None:
+    """在每条助手回答底部渲染 👍 / 👎 反馈；点踩后展开单选归因标签与选填补充框。"""
+    turn_id = message.setdefault("turn_id", f"msg-{msg_index}-{uuid.uuid4().hex[:8]}")
+    session_id = st.session_state.setdefault("session_id", uuid.uuid4().hex[:12])
+    rag_model = message.get("rag_model") or selected_rag_model
+    cited_diseases = _extract_cited_diseases(message.get("content", ""), message.get("sources"))
+
+    prev_saved: dict = message.get("feedback") or {}
+
+    if hasattr(st, "feedback"):
+        thumb_val = st.feedback("thumbs", key=f"fb_thumb_{turn_id}")
+        rating = "up" if thumb_val == 1 else ("down" if thumb_val == 0 else None)
+    else:
+        choice = st.radio(
+            "这条回答有帮助吗？",
+            options=["👍", "👎"],
+            index=None,
+            horizontal=True,
+            key=f"fb_thumb_fallback_{turn_id}",
+            label_visibility="collapsed",
+        )
+        rating = "up" if choice == "👍" else ("down" if choice == "👎" else None)
+
+    reason_label = None
+    comment = ""
+    submitted_comment = False
+
+    if rating == "down":
+        if hasattr(st, "pills"):
+            reason_label = st.pills(
+                "点踩原因（单选，帮助定位改进环节）",
+                options=DISLIKE_REASON_LABELS,
+                selection_mode="single",
+                key=f"fb_reason_{turn_id}",
+                label_visibility="collapsed",
+            )
+        else:
+            reason_label = st.radio(
+                "点踩原因（单选）",
+                options=DISLIKE_REASON_LABELS,
+                index=None,
+                horizontal=True,
+                key=f"fb_reason_{turn_id}",
+                label_visibility="collapsed",
+            )
+
+        col_input, col_btn = st.columns([5, 1])
+        with col_input:
+            comment = st.text_input(
+                "补充说明（选填）",
+                placeholder="可选一句话补充，例如：没找到某个病、漏了某项检查或等待过久…",
+                key=f"fb_comment_{turn_id}",
+                label_visibility="collapsed",
+            )
+        with col_btn:
+            submitted_comment = st.button(
+                "提交",
+                key=f"fb_submit_{turn_id}",
+                use_container_width=True,
+            )
+
+    current_state = {
+        "rating": rating,
+        "reason_label": reason_label if rating == "down" else None,
+        "comment": comment.strip() if rating == "down" else "",
+    }
+    state_changed = (
+        current_state["rating"] != prev_saved.get("rating")
+        or current_state["reason_label"] != prev_saved.get("reason_label")
+        or (
+            rating == "down"
+            and current_state["comment"] != prev_saved.get("comment", "")
+            and (submitted_comment or bool(current_state["comment"]))
+        )
+    )
+
+    if state_changed and (rating is not None or prev_saved.get("rating") is not None):
+        try:
+            save_feedback(
+                turn_id=turn_id,
+                session_id=session_id,
+                rating=rating,
+                rag_model=rag_model,
+                user_query=message.get("query") or user_query,
+                assistant_answer=message.get("content", ""),
+                cited_diseases=cited_diseases,
+                reason_label=current_state["reason_label"],
+                comment=current_state["comment"],
+            )
+            message["feedback"] = current_state
+        except Exception:
+            pass
+
+    saved = message.get("feedback") or {}
+    if rating == "up":
+        st.caption("已记录 👍，感谢反馈。")
+    elif rating == "down":
+        if reason_label:
+            hint = DISLIKE_REASON_BY_LABEL[reason_label]["pipeline_hint"]
+            suffix = " · 已保存补充说明" if saved.get("comment") else ""
+            st.caption(f"已记录 👎 · {reason_label}（定位方向：{hint}）{suffix}")
+        elif saved.get("comment"):
+            st.caption("已记录 👎 · 已保存补充说明，感谢反馈。")
+        else:
+            st.caption("已记录 👎，可点选上方标签或补充一句话帮助我们改进（非必填）。")
+
+
+def _extract_clarification_questions(text: str, source_parents: list | None) -> list[str]:
+    """判断本轮回复是否为模型发起的主动澄清追问（1~2 个以问号结尾的问题且未进入检索）。"""
+    if source_parents or not text:
+        return []
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not 1 <= len(lines) <= 2:
+        return []
+    if all(line.endswith(("？", "?")) for line in lines):
+        return lines
+    return []
+
+
+def _render_clarification_dialog(pending: dict) -> None:
+    """主动弹出澄清追问对话框，引导用户逐项补充关键信息后自动继续检索。"""
+    questions: list[str] = pending.get("questions") or []
+    if not questions:
+        return
+    turn_id = pending.get("turn_id", "clarify")
+    original_query = pending.get("original_query", "")
+
+    @st.dialog("需要补充一点信息，帮您更准确检索")
+    def _clarify_modal() -> None:
+        if original_query:
+            st.caption(f"您的提问：{original_query}")
+        st.markdown("为了更准确地匹配医学知识库内容，请补充以下关键信息（可只填了解的部分）：")
+
+        answers: list[tuple[str, str]] = []
+        for idx, question in enumerate(questions):
+            ans = st.text_input(
+                question,
+                placeholder="请输入您的情况，不清楚可留空…",
+                key=f"clarify_ans_{turn_id}_{idx}",
+            )
+            answers.append((question, ans.strip()))
+
+        col_submit, col_skip = st.columns([3, 2])
+        with col_submit:
+            submit_clicked = st.button(
+                "提交补充并继续检索",
+                type="primary",
+                use_container_width=True,
+                key=f"clarify_submit_{turn_id}",
+            )
+        with col_skip:
+            skip_clicked = st.button(
+                "不清楚，直接检索",
+                use_container_width=True,
+                key=f"clarify_skip_{turn_id}",
+            )
+
+        if submit_clicked:
+            filled = [f"{q} {a}" for q, a in answers if a]
+            if not filled:
+                st.warning("请至少填写一项补充信息，或点击右侧「不清楚，直接检索」。")
+                return
+            reply_text = "；".join(filled)
+            st.session_state["pending_clarification"] = None
+            st.session_state.setdefault("messages", []).append(
+                {"role": "user", "content": clean_display_text(reply_text)}
+            )
+            st.rerun()
+
+        if skip_clicked:
+            st.session_state["pending_clarification"] = None
+            st.session_state.setdefault("messages", []).append(
+                {"role": "user", "content": "暂时不清楚更多细节，请结合我刚才的问题直接按已知信息检索。"}
+            )
+            st.rerun()
+
+    _clarify_modal()
 
 
 def render_chat_tab(resources: AppResources, selected_rag_model: str) -> None:
@@ -376,7 +615,10 @@ def render_chat_tab(resources: AppResources, selected_rag_model: str) -> None:
     messages = st.session_state.setdefault("messages", [])
 
     # 1) 先渲染全部历史消息
-    for message in messages:
+    last_user_query = ""
+    for idx, message in enumerate(messages):
+        if message["role"] == "user":
+            last_user_query = message.get("content", "")
         with st.chat_message(message["role"]):
             content = clean_display_text(message["content"])
             sources = message.get("sources") if message["role"] == "assistant" else None
@@ -391,15 +633,35 @@ def render_chat_tab(resources: AppResources, selected_rag_model: str) -> None:
                 )
             else:
                 st.markdown(content)
+            if message["role"] == "assistant":
+                if message.get("is_clarification") and idx == len(messages) - 1:
+                    if st.button(
+                        "打开追问补充弹窗",
+                        key=f"reopen_clarify_{message.get('turn_id', idx)}",
+                    ):
+                        st.session_state["pending_clarification"] = {
+                            "turn_id": message.get("turn_id", f"clarify-{idx}"),
+                            "original_query": message.get("query") or last_user_query,
+                            "questions": message.get("clarification_questions")
+                            or _extract_clarification_questions(content, None),
+                        }
+                        st.rerun()
+                _render_message_feedback(message, idx, last_user_query, selected_rag_model)
 
     # 2) 若最后一条是用户提问，则生成助手回复（生成完毕后会 rerun，使输入框回到最下方）
     if messages and messages[-1]["role"] == "user":
         _generate_assistant_response(resources, selected_rag_model, messages)
         return
 
-    # 3) 输入框始终放在所有消息之后，即页面底部
+    # 3) 若上一轮触发了主动追问，自动弹出补充信息对话框
+    pending_clarification = st.session_state.get("pending_clarification")
+    if pending_clarification and hasattr(st, "dialog"):
+        _render_clarification_dialog(pending_clarification)
+
+    # 4) 输入框始终放在所有消息之后，即页面底部
     prompt = st.chat_input("请输入您关于文档的问题")
     if prompt:
+        st.session_state["pending_clarification"] = None
         messages.append({"role": "user", "content": clean_display_text(prompt)})
         st.rerun()
 
@@ -410,7 +672,7 @@ def _generate_assistant_response(
     """为最后一条用户消息生成流式回复，并追加到会话历史中。"""
     with st.chat_message("assistant"):
         history_for_rag = messages[:-1]
-        with st.spinner("正在检索知识库并思考..."):
+        with st.spinner("正在处理你的问题..."):
             stream_generator, _, source_parents = rag_pipeline_stream(
                 messages[-1]["content"],
                 resources=resources,
@@ -418,6 +680,7 @@ def _generate_assistant_response(
                 collection=_active_collection(),
                 history=history_for_rag,
                 answer_model=selected_rag_model,
+                clarify=True,
             )
 
             # 思考面板与回答正文各占一个占位符：
@@ -455,163 +718,34 @@ def _generate_assistant_response(
         # 生成结束：把 [来源: 疾病名·字段] 渲染成可点击展开的原始卡片
         placeholder.markdown(
             render_answer_with_sources(full_response, source_parents),
-            unsafe_allow_html=True,
+            unsafe_allow_html=bool(source_parents),
         )
 
+    turn_id = uuid.uuid4().hex[:12]
+    clarification_questions = _extract_clarification_questions(full_response, source_parents)
     messages.append(
         {
+            "turn_id": turn_id,
             "role": "assistant",
+            "query": messages[-1]["content"],
+            "rag_model": selected_rag_model,
             "content": full_response,
             "sources": source_parents,
             "reasoning": reasoning_text,
+            "feedback": {},
+            "is_clarification": bool(clarification_questions),
+            "clarification_questions": clarification_questions,
         }
     )
-    st.rerun()
-
-
-def render_evaluation_tab(
-    resources: AppResources,
-    selected_rag_model: str,
-    selected_gen_model: str,
-    selected_judge_model: str,
-) -> None:
-    st.subheader("RAG 系统多维度自动化测评 (RAGAs 标准)")
-
-    # 评测集与去重记忆在会话内累积，便于多次生成凑足 100 条且不重复
-    st.session_state.setdefault("test_cases", [])
-    st.session_state.setdefault("generated_queries", [])
-
-    col_input, col_action = st.columns([1, 1])
-    with col_input:
-        num_cases = st.number_input("设定评测样本数量", min_value=1, max_value=50, value=5)
-    with col_action:
-        st.write("")
-        st.write("")
-        generate_btn = st.button("生成评测数据集", use_container_width=True)
-
-    if generate_btn:
-        with st.spinner(f"正在调用 {selected_gen_model} 构建标准参考题库..."):
-            new_cases = generate_evaluation_dataset(
-                st.session_state["chunks"],
-                resources=resources,
-                num_cases=num_cases,
-                gen_model=selected_gen_model,
-                avoid=st.session_state.get("generated_queries", []),
-            )
-            if new_cases:
-                st.session_state["test_cases"].extend(new_cases)
-                st.session_state["generated_queries"].extend(c["query"] for c in new_cases)
-                st.success(
-                    f"新增 {len(new_cases)} 条，当前共 {len(st.session_state['test_cases'])} 条。"
-                )
-            else:
-                st.warning("本次未生成有效题目，请重试。")
-
-    test_cases = st.session_state.get("test_cases", [])
-    if not test_cases:
-        st.info("尚未生成测试集，请在上方设定数量后点击「生成评测数据集」。")
-        return
-
-    st.markdown(f"#### 当前评测数据集（共 {len(test_cases)} 条）")
-    _, col_clear = st.columns([3, 1])
-    with col_clear:
-        if st.button("清空测试集", use_container_width=True):
-            st.session_state["test_cases"] = []
-            st.session_state["generated_queries"] = []
-            st.rerun()
-    st.dataframe(test_cases, use_container_width=True)
-
-    if not st.button("执行 RAGAS 标准评测", type="primary", use_container_width=True):
-        return
-
-    st.markdown("---")
-    scores_total = {"fa": 0, "ar": 0, "cr": 0, "cp": 0}
-    total_cases = len(test_cases)
-
-    progress_bar = st.progress(0)
-    status_text = st.empty()
-    status_text.text(f"正在启动多线程并发测评 (共 {total_cases} 题)...")
-
-    results_list = [None] * total_cases
-    completed_count = 0
-    knowledge_base = st.session_state["knowledge_base"]
-
-    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as executor:
-        future_to_index = {
-            executor.submit(
-                process_single_evaluation,
-                case,
-                selected_rag_model,
-                selected_judge_model,
-                resources,
-                knowledge_base,
-                _active_collection(),
-            ): index
-            for index, case in enumerate(test_cases)
+    if clarification_questions:
+        st.session_state["pending_clarification"] = {
+            "turn_id": turn_id,
+            "original_query": messages[-2]["content"],
+            "questions": clarification_questions,
         }
-
-        for future in concurrent.futures.as_completed(future_to_index):
-            index = future_to_index[future]
-            try:
-                results_list[index] = future.result()
-            except Exception as exc:
-                st.error(f"测试集 {index + 1} 测评发生异常: {exc}")
-                results_list[index] = {
-                    "query": test_cases[index].get("query"),
-                    "ground_truth": test_cases[index].get("ground_truth"),
-                    "rag_ans": "请求失败或超时",
-                    "eval_result": {},
-                }
-
-            completed_count += 1
-            progress_bar.progress(completed_count / total_cases)
-            status_text.text(f"测评进度: {completed_count} / {total_cases} 完成")
-
-    status_text.text("测评数据计算完毕，正在生成报告...")
-    time.sleep(0.5)
-    status_text.empty()
-
-    for index, result in enumerate(results_list):
-        if not result:
-            continue
-
-        eval_result = result["eval_result"]
-        default_eval = {"score": 0, "reason": "解析失败或未返回"}
-        faithfulness = eval_result.get("faithfulness", default_eval)
-        answer_relevancy = eval_result.get("answer_relevancy", default_eval)
-        context_recall = eval_result.get("context_recall", default_eval)
-        context_precision = eval_result.get("context_precision", default_eval)
-
-        scores_total["fa"] += faithfulness.get("score", 0)
-        scores_total["ar"] += answer_relevancy.get("score", 0)
-        scores_total["cr"] += context_recall.get("score", 0)
-        scores_total["cp"] += context_precision.get("score", 0)
-
-        with st.expander(f"测试集 {index + 1}: {clean_display_text(result['query'])}", expanded=False):
-            st.markdown(f"**【基准答案】** {clean_display_text(result['ground_truth'])}")
-            st.markdown(f"**【模型输出】** ({selected_rag_model}) {clean_display_text(result['rag_ans'])}")
-            st.markdown("---")
-
-            sc1, sc2, sc3, sc4 = st.columns(4)
-            sc1.metric("忠实性", f"{faithfulness.get('score', 0)}%")
-            sc2.metric("回答相关性", f"{answer_relevancy.get('score', 0)}%")
-            sc3.metric("上下文召回率", f"{context_recall.get('score', 0)}%")
-            sc4.metric("上下文精确率", f"{context_precision.get('score', 0)}%")
-
-            st.markdown(
-                f"> 裁判评语 ({selected_judge_model}): \n"
-                f"> - 忠实性: {clean_display_text(faithfulness.get('reason'))}\n"
-                f"> - 回答相关性: {clean_display_text(answer_relevancy.get('reason'))}\n"
-                f"> - 上下文召回率: {clean_display_text(context_recall.get('reason'))}\n"
-                f"> - 上下文精确率: {clean_display_text(context_precision.get('reason'))}"
-            )
-
-    st.markdown("### RAGAS 核心指标大盘")
-    col_m1, col_m2, col_m3, col_m4 = st.columns(4)
-    col_m1.metric("忠实性\n(Faithfulness)", f"{scores_total['fa'] / total_cases:.1f}%")
-    col_m2.metric("回答相关性\n(Answer Relevancy)", f"{scores_total['ar'] / total_cases:.1f}%")
-    col_m3.metric("上下文召回率\n(Context Recall)", f"{scores_total['cr'] / total_cases:.1f}%")
-    col_m4.metric("上下文精确率\n(Context Precision)", f"{scores_total['cp'] / total_cases:.1f}%")
+    else:
+        st.session_state["pending_clarification"] = None
+    st.rerun()
 
 
 def main() -> None:

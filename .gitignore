@@ -23,6 +23,7 @@ cache/
 # 4. 本地生成与运行产物
 .workbuddy/
 .venv/
+.venv_mac/
 venv/
 env/
 __pycache__/

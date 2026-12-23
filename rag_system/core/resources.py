@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import uuid
 
 # 当前运行环境无法访问 huggingface.co，强制离线加载本地缓存的模型，
 # 避免 SentenceTransformer/CrossEncoder 构造时联网探 adapter_config.json 触发 10060 超时重试。
@@ -37,7 +38,9 @@ def configure_page() -> None:
 
 
 def initialize_session_state() -> None:
+    st.session_state.setdefault("session_id", uuid.uuid4().hex[:12])
     st.session_state.setdefault("messages", [])
+    st.session_state.setdefault("pending_clarification", None)
     st.session_state.setdefault("knowledge_base", None)
     st.session_state.setdefault("kb_mode", None)
     st.session_state.setdefault("chunks", [])

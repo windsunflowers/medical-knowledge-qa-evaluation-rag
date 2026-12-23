@@ -239,7 +239,7 @@ CUSTOM_CSS = """
 LLM_BASE_URL = os.getenv("LLM_BASE_URL", "https://dashscope.aliyuncs.com/compatible-mode/v1")
 
 # Model roles on DashScope (Qwen)
-QUERY_REWRITE_MODEL_NAME = "qwen-turbo"
+QUERY_REWRITE_MODEL_NAME = "qwen-flash"
 DEFAULT_ANSWER_MODEL_NAME = "qwen-plus"
 DEFAULT_GENERATOR_MODEL_NAME = "qwen-long"
 DEFAULT_JUDGE_MODEL_NAME = "qwen-max"
@@ -266,12 +266,12 @@ MODEL_CATALOG = [
         "modality": "文本",
     },
     {
-        "id": "qwen-turbo",
-        "name": "通义千问 Turbo",
-        "desc": "极速、低成本，适合 Query 改写、简单分类等高频轻量任务。",
+        "id": "qwen-flash",
+        "name": "通义千问 Flash",
+        "desc": "极速、低成本（原 qwen-turbo 升级替代），适合 Query 改写、简单分类等高频轻量任务。",
         "context": "1M",
-        "input_price": "0.3",
-        "output_price": "0.6",
+        "input_price": "0.15",
+        "output_price": "1.5",
         "modality": "文本",
     },
     {
