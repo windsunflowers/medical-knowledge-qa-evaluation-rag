@@ -6,6 +6,10 @@
 
 # 2. 原始数据与大文件（不入库，请本地保留）
 medical.json
+evaluation_data/
+audit_20260922/
+precision_ab_result.json
+score_dist_result.json
 chroma_db/
 cache/
 
@@ -19,7 +23,6 @@ cache/
 !readme-feedback-up.jpg
 !readme-feedback-down.jpg
 !readme-emergency.jpg
-!readme-evaluation.jpg
 !readme-judge.jpg
 *.jpeg
 *.png

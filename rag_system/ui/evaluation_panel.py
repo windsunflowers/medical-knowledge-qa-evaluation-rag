@@ -7,13 +7,10 @@ import json
 
 import streamlit as st
 
-from rag_system.config import EMBEDDING_MODEL_NAME, MEDICAL_JSON_PATH, RERANK_MODEL_NAME, RETRIEVAL_TOP_K, RERANK_TOP_N, RERANK_SCORE_THRESHOLD
+from rag_system.config import EMBEDDING_MODEL_NAME, RERANK_MODEL_NAME, RETRIEVAL_TOP_K, RERANK_TOP_N, RERANK_SCORE_THRESHOLD
 from rag_system.core.state import AppResources
-from rag_system.services.evaluation import generate_evaluation_dataset, process_single_evaluation
-from rag_system.services.fixed_benchmark import (
-    FIXED_METRICS, LLM_METRICS, PROJECT_ROOT, SCORER_VERSION,
-    file_sha256, load_fixed_benchmark, summarize_results,
-)
+from rag_system.services.evaluation import (generate_evaluation_dataset, process_single_evaluation,
+                                            LLM_METRICS, summarize_results)
 
 
 def _medical_collection():
@@ -30,7 +27,7 @@ def _generated_cases(resources: AppResources, gen_model: str) -> list[dict]:
         count = st.number_input("新增题目数量", min_value=1, max_value=50, value=5, key="generated_case_count")
         generate = st.button("生成评测题目", width="stretch", key="generate_evaluation_cases")
     with right:
-        st.caption("生成题目会改变评测集合；版本比较建议使用固定 100 题。")
+        st.caption("每次生成的题目可能不同；请在比较结果时记录题目内容。")
         if st.button("清空生成题集", width="stretch", key="clear_generated_cases"):
             st.session_state["test_cases"] = []
             st.session_state["generated_queries"] = []
@@ -60,31 +57,6 @@ def _generated_cases(resources: AppResources, gen_model: str) -> list[dict]:
     return [{**case, "id": case.get("id", f"GEN{i+1:03d}")} for i, case in enumerate(st.session_state["test_cases"])]
 
 
-def _fixed_dataset() -> tuple[list[dict], dict]:
-    try:
-        dataset = load_fixed_benchmark()
-    except (OSError, ValueError, TypeError) as exc:
-        st.error(f"无法加载固定题集：{exc}")
-        return [], {}
-    source = PROJECT_ROOT / MEDICAL_JSON_PATH
-    try:
-        source_matches = file_sha256(source) == dataset["source_sha256"]
-    except OSError:
-        source_matches = False
-    st.success(f"当前题集：{dataset['benchmark_id']} · {dataset['version']} · {dataset['case_count']} 题 · {dataset['disease_count']} 种不同疾病 · 重复疾病 0")
-    st.caption(f"口语化问题 · 每种疾病 1 题 · {len(dataset['selection_group_counts'])} 个选题分组各 5 题 · 顺序交错并冻结")
-    if not source_matches:
-        st.warning("当前 medical.json 与题集来源版本不同。题目和标准答案继续保持冻结；本次结果将记录版本不一致。")
-    st.download_button(
-        "下载固定 100 题及标准答案", json.dumps(dataset, ensure_ascii=False, indent=2),
-        file_name=dataset["benchmark_id"].replace("-", "_")+".json", mime="application/json", key="download_fixed_dataset",
-    )
-    metadata = {k: dataset[k] for k in ("benchmark_id", "version", "source_sha256")}
-    metadata["source_matches"] = source_matches
-    metadata["dataset_sha256"] = hashlib.sha256(json.dumps(dataset, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
-    return dataset["cases"], metadata
-
-
 def _render_saved_report(report: dict, metadata: dict) -> None:
     saved = report["dataset"]
     current = all(saved.get(key) == metadata.get(key) for key in ("benchmark_id", "version", "dataset_sha256"))
@@ -98,7 +70,7 @@ def _render_saved_report(report: dict, metadata: dict) -> None:
 
 def _render_report(report: dict) -> None:
     mode = report["scoring_mode"]
-    labels = FIXED_METRICS if mode == "fixed" else LLM_METRICS
+    labels = LLM_METRICS
     summary = report["summary"]
     st.markdown("#### 上次运行结果")
     st.caption(f"题集：{report['dataset']['benchmark_id']} · 版本：{report['dataset'].get('version') or '会话生成'} · 评分：{report['scorer_version']}")
@@ -133,12 +105,6 @@ def _render_report(report: dict) -> None:
                 item = result.get("eval_result", {}).get(key, {})
                 if item:
                     st.write(f"{label}：{item.get('score')}；{item.get('reason', '')}")
-            if mode == "fixed" and result.get("details"):
-                details = result["details"]
-                st.write("回答遗漏的原文要点：", details["missing_facts"])
-                st.write("检索遗漏的原文要点：", details["missing_context_facts"])
-                st.write("检索到的疾病：", details["retrieved_diseases"])
-                st.write("标准化全文完全一致：", details["exact_match"])
             st.markdown("**实际检索上下文**")
             st.text(result.get("retrieved_context", ""))
 
@@ -147,19 +113,15 @@ def render_evaluation_tab(
     resources: AppResources, selected_rag_model: str, selected_gen_model: str, selected_judge_model: str,
 ) -> None:
     st.subheader("RAG 系统评测")
-    choice = st.radio("评测方式", ["固定问答对评测", "LLM as Judge"], horizontal=True, key="evaluation_mode")
-    mode = "fixed" if choice == "固定问答对评测" else "llm"
-    if mode == "fixed":
-        st.info("使用冻结的 100 道问答对；规则评分不调用裁判模型。被测 RAG 仍需调用答题模型。")
-        st.caption("原文要点覆盖率采用字面/已登记别名匹配；答案字符 F1 同时考虑遗漏和冗余。同义改写可能漏计，这些指标不等同于医学正确率。检索指标仅核对目标疾病卡片。")
-        cases, metadata = _fixed_dataset()
-    else:
-        st.info(f"由 {selected_judge_model} 对忠实性、回答相关性和检索质量进行模型评分；结果属于自定义 LLM 裁判评测。")
-        source = st.radio("题目来源", ["固定 100 题", "LLM 生成题目"], horizontal=True, key="llm_case_source")
-        if source == "固定 100 题":
-            cases, metadata = _fixed_dataset()
-        else:
-            cases, metadata = _generated_cases(resources, selected_gen_model), {"benchmark_id": "session-generated", "version": None}
+    mode = "llm"
+    st.info(f"由 {selected_judge_model} 对忠实性、回答相关性和检索质量进行模型评分；结果属于自定义 LLM 裁判评测。")
+    cases = _generated_cases(resources, selected_gen_model)
+    metadata = {
+        "benchmark_id": "session-generated", "version": None,
+        "dataset_sha256": hashlib.sha256(
+            json.dumps(cases, ensure_ascii=False, sort_keys=True).encode()
+        ).hexdigest(),
+    }
     report_key = f"evaluation_report_{mode}"
     if not cases:
         st.info("当前没有可用的评测题目。")
@@ -181,7 +143,7 @@ def render_evaluation_tab(
         status.text(f"评测进度：0 / {len(selected)}")
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
             pending = {executor.submit(process_single_evaluation, case, selected_rag_model, selected_judge_model,
-                                       resources, knowledge_base, collection, mode): i for i, case in enumerate(selected)}
+                                       resources, knowledge_base, collection): i for i, case in enumerate(selected)}
             for completed, future in enumerate(concurrent.futures.as_completed(pending), 1):
                 index = pending[future]
                 case = selected[index]
@@ -198,13 +160,13 @@ def render_evaluation_tab(
         # Persist results across Streamlit reruns and mode changes.
         st.session_state[report_key] = {
             "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "scoring_mode": mode, "scorer_version": SCORER_VERSION if mode == "fixed" else "llm-judge-v1",
+            "scoring_mode": mode, "scorer_version": "llm-judge-v1",
             "rag_model": selected_rag_model, "judge_model": selected_judge_model if mode == "llm" else None,
             "dataset": {**metadata, "selected_cases_sha256": hashlib.sha256(json.dumps(selected, ensure_ascii=False, sort_keys=True).encode()).hexdigest()},
             "case_ids": [c["id"] for c in selected],
             "retrieval_config": {"embedding_model": EMBEDDING_MODEL_NAME, "reranker_model": RERANK_MODEL_NAME,
                                  "top_k": RETRIEVAL_TOP_K, "top_n": RERANK_TOP_N, "score_threshold": RERANK_SCORE_THRESHOLD},
-            "summary": summarize_results(results, mode), "results": results,
+            "summary": summarize_results(results), "results": results,
         }
     if report_key in st.session_state:
         _render_saved_report(st.session_state[report_key], metadata)

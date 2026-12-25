@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import json
 import random
@@ -9,7 +9,15 @@ from typing import Dict, List, Optional
 from rag_system.config import DEFAULT_GENERATOR_MODEL_NAME, DEFAULT_JUDGE_MODEL_NAME
 from rag_system.core.state import AppResources, KnowledgeBase
 from rag_system.services.rag_pipeline import rag_pipeline
-from rag_system.services.fixed_benchmark import LLM_METRICS, evaluate_fixed_answer
+LLM_METRICS = {"faithfulness": "忠实性", "answer_relevancy": "回答相关性",
+               "context_recall": "上下文召回率", "context_precision": "上下文精确率"}
+
+
+def summarize_results(results: list[dict]) -> dict:
+    valid = [r for r in results if r.get("status") == "ok"]
+    return {"total": len(results), "success": len(valid), "failed": len(results) - len(valid),
+            "scores": {key: round(sum(r["eval_result"][key]["score"] for r in valid) / len(valid), 2)
+                       if valid else None for key in LLM_METRICS}}
 
 
 def _parse_child_tag(child: str):
@@ -242,10 +250,7 @@ def process_single_evaluation(
     resources: AppResources,
     knowledge_base: KnowledgeBase,
     collection,
-    scoring_mode: str = "llm",
 ) -> Dict:
-    if scoring_mode not in {"llm", "fixed"}:
-        raise ValueError("未知评测方式")
     started = time.perf_counter()
     query = case.get("query")
     ground_truth = case.get("ground_truth")
@@ -261,16 +266,10 @@ def process_single_evaluation(
     # 避免固定套话/标注文本污染忠实度与相关性，并保证与历史指标口径一致；
     # UI 展示仍返回原始 rag_answer（含免责声明与来源标注）。
     eval_answer = strip_disclaimer(strip_source_tags(rag_answer))
-    details = {}
-    if scoring_mode == "fixed":
-        fixed = evaluate_fixed_answer(case, rag_answer, retrieved_context)
-        evaluation_result = fixed["metrics"]
-        details = fixed["details"]
-    else:
-        evaluation_result = evaluate_answer(
-            query, eval_answer, ground_truth, retrieved_context,
-            resources=resources, judge_model=judge_model,
-        )
+    evaluation_result = evaluate_answer(
+        query, eval_answer, ground_truth, retrieved_context,
+        resources=resources, judge_model=judge_model,
+    )
 
     return {
         "case_id": case.get("id"),
@@ -281,8 +280,7 @@ def process_single_evaluation(
         "rag_ans": rag_answer,
         "eval_result": evaluation_result,
         "retrieved_context": retrieved_context,
-        "details": details,
-        "scoring_mode": scoring_mode,
+        "scoring_mode": "llm",
         "status": "judge_failed" if evaluation_result.get("_error") else "ok",
         "error": evaluation_result.get("_error"),
         "elapsed_seconds": round(time.perf_counter()-started, 3),
