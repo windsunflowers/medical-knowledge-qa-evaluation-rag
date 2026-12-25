@@ -2,11 +2,17 @@
 
 基于 RAG 的中文医疗知识问答与自动化评测系统。定位为**医学知识学习与参考工具**，不做诊断、不开处方。
 
-![问答界面](image1.png)
+### 医疗知识问答
 
-![来源溯源](image2.png)
+![医疗知识问答首页](readme-chat.jpg)
 
-![评测界面](image3.png)
+### 固定问答对评测
+
+![固定问答对评测界面](readme-evaluation.jpg)
+
+### LLM as Judge 评测
+
+![LLM as Judge 评测界面](readme-judge.jpg)
 
 ## 核心流程
 
