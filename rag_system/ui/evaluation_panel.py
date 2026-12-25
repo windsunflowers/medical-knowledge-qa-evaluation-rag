@@ -11,6 +11,7 @@ from rag_system.config import EMBEDDING_MODEL_NAME, RERANK_MODEL_NAME, RETRIEVAL
 from rag_system.core.state import AppResources
 from rag_system.services.evaluation import (generate_evaluation_dataset, process_single_evaluation,
                                             LLM_METRICS, summarize_results)
+from rag_system.services.evaluation_dataset import load_local_questions
 
 
 def _medical_collection():
@@ -115,13 +116,22 @@ def render_evaluation_tab(
     st.subheader("RAG 系统评测")
     mode = "llm"
     st.info(f"由 {selected_judge_model} 对忠实性、回答相关性和检索质量进行模型评分；结果属于自定义 LLM 裁判评测。")
-    cases = _generated_cases(resources, selected_gen_model)
-    metadata = {
-        "benchmark_id": "session-generated", "version": None,
-        "dataset_sha256": hashlib.sha256(
-            json.dumps(cases, ensure_ascii=False, sort_keys=True).encode()
-        ).hexdigest(),
-    }
+    source = st.radio("题目来源", ["本地 100 题", "模型生成题目"], horizontal=True, key="llm_case_source")
+    if source == "本地 100 题":
+        try:
+            cases, metadata = load_local_questions()
+            st.success(f"已加载本地题集：{metadata['benchmark_id']} · {metadata['version']} · {len(cases)} 题")
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            cases, metadata = [], {}
+            st.warning(f"无法加载本地题集：{exc}。请检查 evaluation_data 下的题集文件和配置，或选择模型生成题目。")
+    else:
+        cases = _generated_cases(resources, selected_gen_model)
+        metadata = {
+            "benchmark_id": "session-generated", "version": None,
+            "dataset_sha256": hashlib.sha256(
+                json.dumps(cases, ensure_ascii=False, sort_keys=True).encode()
+            ).hexdigest(),
+        }
     report_key = f"evaluation_report_{mode}"
     if not cases:
         st.info("当前没有可用的评测题目。")
