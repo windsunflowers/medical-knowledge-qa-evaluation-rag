@@ -38,6 +38,7 @@ from rag_system.services.feedback import (
 from rag_system.services.indexing import clear_index, load_knowledge_base, save_knowledge_base
 from rag_system.services.medical_loader import load_medical_chunks
 from rag_system.services.rag_pipeline import rag_pipeline_stream
+from rag_system.services.emergency import detect_emergency, EMERGENCY_MESSAGE
 from rag_system.core.state import KnowledgeBase
 import jieba
 from rank_bm25 import BM25Okapi
@@ -627,7 +628,10 @@ def render_chat_tab(resources: AppResources, selected_rag_model: str) -> None:
                 thinking_html = render_thinking_panel(message.get("reasoning", ""))
                 if thinking_html:
                     st.markdown(thinking_html, unsafe_allow_html=True)
-            if sources:
+            if message.get("is_emergency"):
+                st.error(message["content"], icon="🚨")
+                st.markdown("[📞 拨打 120（中国大陆）](tel:120)")
+            elif sources:
                 st.markdown(
                     render_answer_with_sources(content, sources), unsafe_allow_html=True
                 )
@@ -670,6 +674,19 @@ def _generate_assistant_response(
     resources: AppResources, selected_rag_model: str, messages: list
 ) -> None:
     """为最后一条用户消息生成流式回复，并追加到会话历史中。"""
+    if detect_emergency(messages[-1]["content"]):
+        st.session_state["pending_clarification"] = None
+        messages.append({
+            "turn_id": uuid.uuid4().hex[:12],
+            "role": "assistant",
+            "query": messages[-1]["content"],
+            "content": EMERGENCY_MESSAGE,
+            "is_emergency": True,
+            "sources": [],
+            "feedback": {},
+        })
+        st.rerun()
+        return
     with st.chat_message("assistant"):
         history_for_rag = messages[:-1]
         with st.spinner("正在处理你的问题..."):
@@ -750,6 +767,7 @@ def _generate_assistant_response(
 
 def main() -> None:
     configure_page()
+    st.warning("如遇紧急情况，请立即联系当地急救服务；中国大陆可拨打 120。请勿等待系统回复。", icon="🚨")
 
     try:
         resources = load_resources()
