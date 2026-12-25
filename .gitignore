@@ -12,6 +12,9 @@ cache/
 # 3. 媒体与文档产物（截图、导出文件等）
 *.jpg
 !readme-chat.jpg
+!readme-answer.jpg
+!readme-source.jpg
+!readme-followup.jpg
 !readme-evaluation.jpg
 !readme-judge.jpg
 *.jpeg
